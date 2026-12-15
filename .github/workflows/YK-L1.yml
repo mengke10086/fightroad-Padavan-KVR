@@ -1,54 +1,95 @@
-name: Build Padavan YK-L1 (fightroad)
+name: Build Padavan-KVR (YK-L1)
 
 on:
-  workflow_dispatch:        # 手动触发 Run workflow
+  workflow_dispatch:
   push:
-    branches: [ master, main ]
+    tags: ['v*']
+
+permissions:
+  contents: write
 
 env:
-  SRC_DIR: /opt/fightroad-Padavan-KVR
-  WORK_DIR: /opt/fightroad-Padavan-KVR/trunk
-  BOARD: YK-L1
-  CONFIG_SRC: configs/boards/YK-L1/kernel-3.4.x.config
+  TZ: Asia/Shanghai
+  SRC: /opt/rt-n56u
+  TNAME: YK-L1          # ✅ 锁死 YK-L1（L1/L1C/L1W 通刷）
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
-
+    runs-on: ubuntu-22.04        # Padavan 3.4 最稳；别用退役的 20.04
     steps:
-    - name: Checkout source
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 1
+      - name: 确认 bash
+        run: |
+          ls -l /usr/bin/bash || sudo apt-get install -y bash
+          bash --version | head -1
 
-    - name: Install build dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          build-essential libncurses5-dev libncursesw5-dev \
-          zlib1g-dev gawk flex bison wget unzip \
-          git curl xxd fakeroot cpio
+      - name: 安装构建依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install unzip libtool-bin curl cmake gperf gawk flex bison \
+            nano xxd fakeroot kmod cpio git python3-docutils python3-pip \
+            gettext automake autopoint texinfo build-essential help2man \
+            pkg-config zlib1g-dev libgmp3-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libltdl-dev wget libc-dev-bin \
+            gcc-multilib g++-multilib
+          pip3 install pycryptodome
 
-    - name: Download toolchain (mipsel)
-      working-directory: ${{ env.SRC_DIR }}/toolchain-mipsel
-      run: |
-        chmod +x dl_toolchain.sh
-        ./dl_toolchain.sh
+      - name: 检出源码到 /opt/rt-n56u（Padavan 路径硬编码）
+        uses: actions/checkout@v4
+        with:
+          path: ${{ env.SRC }}
+          fetch-depth: 1
 
-    - name: Copy YK-L1 config & prepare
-      working-directory: ${{ env.WORK_DIR }}
-      run: |
-        cp ${{ env.CONFIG_SRC }} .config
-        make oldconfig
+      - name: 下载 mipsel 工具链
+        working-directory: ${{ env.SRC }}/toolchain-mipsel
+        run: |
+          chmod +x dl_toolchain.sh
+          sh dl_toolchain.sh
+          ls -l ${{ env.SRC }}/toolchain-mipsel
 
-    - name: Compile firmware (YK-L1)
-      working-directory: ${{ env.WORK_DIR }}
-      run: make -j$(nproc)
+      - name: YK-L1 存储扩容（防集成插件后固件超闪存）
+        run: |
+          # YK-L1 默认 storage 偏小，按社区常用值扩到 ~21M（十进制 22020096 = 0x1500000）
+          sed -i 's/SIZ=0x80000/SIZ=0x1500000/g' \
+            ${{ env.SRC }}/trunk/configs/boards/YK-L1/kernel-3.4.x.config || true
+          sed -i 's/size_etc="6M"/size_etc="21M"/g' \
+            ${{ env.SRC }}/trunk/user/scripts/dev_init.sh
+          sed -i 's/size_tmp="24M"/size_tmp="30M"/g' \
+            ${{ env.SRC }}/trunk/user/scripts/dev_init.sh
+          sed -i 's/mtd_part_size=65536/mtd_part_size=22020096/g' \
+            ${{ env.SRC }}/trunk/user/scripts/mtd_storage.sh
 
-    - name: Upload firmware artifact
-      if: success()
-      uses: actions/upload-artifact@v4
-      with:
-        name: Padavan-YK-L1-Firmware
-        path: ${{ env.WORK_DIR }}/images/*.trx
-        if-no-files-found: error
+      - name: 复制 YK-L1 配置并清理
+        working-directory: ${{ env.SRC }}/trunk
+        run: |
+          test -f configs/templates/${TNAME}.config || { echo "❌ 缺 YK-L1.config"; exit 1; }
+          cp -f configs/templates/${TNAME}.config .config
+          ./clear_tree
+
+      - name: 编译 YK-L1 固件
+        working-directory: ${{ env.SRC }}/trunk
+        run: |
+          # 按需开关插件（示例：开 OpenSSL CLI）
+          sed -i 's/CONFIG_FIRMWARE_INCLUDE_OPENSSL_EXE=n/CONFIG_FIRMWARE_INCLUDE_OPENSSL_EXE=y/g' .config
+          fakeroot ./build_firmware_modify ${TNAME}
+
+      - name: 收集固件
+        run: |
+          mkdir -p artifacts
+          cp ${{ env.SRC }}/trunk/images/*.trx artifacts/ 2>/dev/null || \
+          cp ${{ env.SRC }}/trunk/images/*.bin artifacts/ 2>/dev/null || true
+          ls -lh artifacts/
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: padavan-${{ env.TNAME }}-${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: error
+
+      - name: 发布 Release（tag 触发）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
